@@ -3,8 +3,6 @@ from __future__ import annotations
 from typing import Any
 
 import voluptuous as vol
-from homeassistant import config_entries
-
 from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
     async_discovered_service_info,
@@ -18,7 +16,6 @@ from pathlib import Path
 
 class GoveeConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
-    CONNECTION_CLASS = config_entries.CONN_CLASS_CLOUD_POLL
 
     def __init__(self) -> None:
         """Initialize the config flow."""
@@ -33,11 +30,21 @@ class GoveeConfigFlow(ConfigFlow, domain=DOMAIN):
             CONF_TYPE_BLE: 'BLE',
         }
 
+    def _load_available_models(self) -> None:
+        """Load the list of supported models from the jsons folder (runs in the executor)."""
+        models: list[str] = []
         jsons_path = Path(Path(__file__).parent / "jsons")
-        for file in jsons_path.iterdir():
-            self._available_models.append(file.name.replace(".json", ""))
+        try:
+            for file in jsons_path.iterdir():
+                models.append(file.name.replace(".json", ""))
+        except OSError:
+            pass
+        models.sort()
+        self._available_models = models
 
-        self._available_models.sort()
+    async def _async_ensure_models_loaded(self) -> None:
+        if not self._available_models:
+            await self.hass.async_add_executor_job(self._load_available_models)
 
     async def async_step_bluetooth(
             self, discovery_info: BluetoothServiceInfoBleak
@@ -53,6 +60,7 @@ class GoveeConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> FlowResult:
         """Confirm discovery."""
         assert self._discovery_info is not None
+        await self._async_ensure_models_loaded()
         discovery_info = self._discovery_info
         title = discovery_info.name
         if user_input is not None:
@@ -101,6 +109,7 @@ class GoveeConfigFlow(ConfigFlow, domain=DOMAIN):
             self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         errors = {}
+        await self._async_ensure_models_loaded()
         current_addresses = self._async_current_ids()
         for discovery_info in async_discovered_service_info(self.hass, False):
             address = discovery_info.address

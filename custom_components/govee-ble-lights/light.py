@@ -14,6 +14,8 @@ from homeassistant.components.light import (ATTR_BRIGHTNESS, ATTR_RGB_COLOR, ATT
 
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.storage import Store
 import homeassistant.util.color as color_util
 
@@ -31,7 +33,7 @@ SCAN_INTERVAL = timedelta(seconds=30)
 _LOGGER = logging.getLogger(__name__)
 
 UUID_CONTROL_CHARACTERISTIC = '00010203-0405-0607-0809-0a0b0c0d2b11'
-EFFECT_PARSE = re.compile("\[(\d+)/(\d+)/(\d+)/(\d+)]")
+EFFECT_PARSE = re.compile(r"\[(\d+)/(\d+)/(\d+)/(\d+)]")
 SEGMENTED_MODELS = ['H6053', 'H6072', 'H6102', 'H6199']
 
 class LedCommand(IntEnum):
@@ -81,6 +83,7 @@ class GoveeAPILight(LightEntity, dict):
 
         self._state = None
         self._brightness = None
+        self._attr_effect_list = None
 
         self.device_data = device
         self.sku = self.device_data["sku"]
@@ -108,18 +111,25 @@ class GoveeAPILight(LightEntity, dict):
                     LightEntityFeature.EFFECT | LightEntityFeature.FLASH | LightEntityFeature.TRANSITION
                 )
 
-        if ColorMode.ONOFF in color_modes:
-            self._attr_supported_color_modes = {ColorMode.ONOFF}
-        if ColorMode.BRIGHTNESS in color_modes:
-            self._attr_supported_color_modes = {ColorMode.BRIGHTNESS}
-        if ColorMode.COLOR_TEMP in color_modes:
-            self._attr_supported_color_modes = {ColorMode.COLOR_TEMP}
+        # Home Assistant rules: ONOFF/BRIGHTNESS are exclusive and cannot be combined
+        # with other color modes; RGB and COLOR_TEMP may be combined.
+        supported_color_modes: set[ColorMode] = set()
         if ColorMode.RGB in color_modes:
-            self._attr_supported_color_modes = {ColorMode.RGB}
+            supported_color_modes.add(ColorMode.RGB)
+        if ColorMode.COLOR_TEMP in color_modes:
+            supported_color_modes.add(ColorMode.COLOR_TEMP)
+        if not supported_color_modes:
+            if ColorMode.BRIGHTNESS in color_modes:
+                supported_color_modes.add(ColorMode.BRIGHTNESS)
+            elif ColorMode.ONOFF in color_modes:
+                supported_color_modes.add(ColorMode.ONOFF)
+        if supported_color_modes:
+            self._attr_supported_color_modes = supported_color_modes
 
-        self._state = None
-        self._brightness = None
-        self.update_scenes()
+    async def async_added_to_hass(self) -> None:
+        """Load the scene list once the entity (and self.hass) is available."""
+        await super().async_added_to_hass()
+        await self.update_scenes()
 
     async def async_update(self):
         """Retrieve latest state."""
@@ -130,7 +140,8 @@ class GoveeAPILight(LightEntity, dict):
             if cap['instance'] == 'powerSwitch':
                 self._state = cap['state']['value'] == 1
             if cap['instance'] == 'brightness':
-                self._brightness = cap['state']['value']
+                # The Govee API reports brightness on a 0-100 scale; HA uses 0-255.
+                self._brightness = round(cap['state']['value'] * 255 / 100)
             if cap['instance'] == 'colorTemperatureK':
                 value = cap['state']['value']
                 if value != 0:
@@ -202,7 +213,7 @@ class GoveeAPILight(LightEntity, dict):
         self._state = False
 
 
-class GoveeBluetoothLight(LightEntity):
+class GoveeBluetoothLight(RestoreEntity, LightEntity):
     _attr_color_mode = ColorMode.RGB
     _attr_supported_color_modes = {ColorMode.RGB}
     _attr_supported_features = LightEntityFeature(
@@ -216,24 +227,53 @@ class GoveeBluetoothLight(LightEntity):
         self._ble_device = ble_device
         self._state = None
         self._brightness = None
+        self._model_json: dict | None = None
+        self._effect_list: list[str] | None = None
+
+    def _load_model_json(self) -> None:
+        """Read and parse the model JSON (runs in the executor) and cache the effect list."""
+        path = Path(__file__).parent / "jsons" / (self._model + ".json")
+        try:
+            self._model_json = json.loads(path.read_text())
+        except (OSError, ValueError) as err:
+            _LOGGER.warning("Could not load Govee model JSON %s: %s", path, err)
+            self._model_json = None
+            self._effect_list = []
+            return
+
+        effect_list: list[str] = []
+        try:
+            for categoryIdx, category in enumerate(self._model_json['data']['categories']):
+                for sceneIdx, scene in enumerate(category['scenes']):
+                    for leffectIdx, lightEffect in enumerate(scene['lightEffects']):
+                        for seffectIxd, specialEffect in enumerate(lightEffect['specialEffect']):
+                            # if 'supportSku' not in specialEffect or self._model in specialEffect['supportSku']:
+                            # Workaround cause we need to store some metadata in effect (effect names not unique)
+                            indexes = str(categoryIdx) + "/" + str(sceneIdx) + "/" + str(leffectIdx) + "/" + str(
+                                seffectIxd)
+                            effect_list.append(
+                                category['categoryName'] + " - " + scene['sceneName'] + ' - ' + lightEffect[
+                                    'scenceName'] + " [" + indexes + "]")
+        except (KeyError, TypeError) as err:
+            _LOGGER.warning("Unexpected Govee model JSON format in %s: %s", path, err)
+            effect_list = []
+        self._effect_list = effect_list
+
+    async def async_added_to_hass(self) -> None:
+        """Cache the model JSON off the event loop and restore the last known state."""
+        await super().async_added_to_hass()
+        await self.hass.async_add_executor_job(self._load_model_json)
+
+        last_state = await self.async_get_last_state()
+        if last_state is not None and last_state.state in ("on", "off"):
+            self._state = last_state.state == "on"
+            brightness = last_state.attributes.get(ATTR_BRIGHTNESS)
+            if brightness is not None:
+                self._brightness = brightness
 
     @property
     def effect_list(self) -> list[str] | None:
-        effect_list = []
-        json_data = json.loads(Path(Path(__file__).parent / "jsons" / (self._model + ".json")).read_text())
-        for categoryIdx, category in enumerate(json_data['data']['categories']):
-            for sceneIdx, scene in enumerate(category['scenes']):
-                for leffectIdx, lightEffect in enumerate(scene['lightEffects']):
-                    for seffectIxd, specialEffect in enumerate(lightEffect['specialEffect']):
-                        # if 'supportSku' not in specialEffect or self._model in specialEffect['supportSku']:
-                        # Workaround cause we need to store some metadata in effect (effect names not unique)
-                        indexes = str(categoryIdx) + "/" + str(sceneIdx) + "/" + str(leffectIdx) + "/" + str(
-                            seffectIxd)
-                        effect_list.append(
-                            category['categoryName'] + " - " + scene['sceneName'] + ' - ' + lightEffect[
-                                'scenceName'] + " [" + indexes + "]")
-
-        return effect_list
+        return self._effect_list
 
     @property
     def name(self) -> str:
@@ -254,15 +294,36 @@ class GoveeBluetoothLight(LightEntity):
         """Return true if light is on."""
         return self._state
 
+    async def _async_write_commands(self, commands: list[bytes]) -> None:
+        """Write all commands over a single BLE connection and always disconnect."""
+        client = await self._connectBluetooth()
+        try:
+            for command in commands:
+                await client.write_gatt_char(UUID_CONTROL_CHARACTERISTIC, command, False)
+        finally:
+            await self._async_disconnect(client)
+
+    @staticmethod
+    async def _async_disconnect(client) -> None:
+        if client is not None and client.is_connected:
+            try:
+                await client.disconnect()
+            except Exception as err:  # noqa: BLE001 - never mask the command result
+                _LOGGER.debug("Error disconnecting from Govee BLE light: %s", err)
+
     async def async_turn_on(self, **kwargs) -> None:
+        if ATTR_BRIGHTNESS in kwargs and kwargs.get(ATTR_BRIGHTNESS) == 0:
+            await self.async_turn_off()
+            return
+
         commands = [self._prepareSinglePacketData(LedCommand.POWER, [0x1])]
 
-        self._state = True
-
+        brightness = None
         if ATTR_BRIGHTNESS in kwargs:
             brightness = kwargs.get(ATTR_BRIGHTNESS, 255)
-            commands.append(self._prepareSinglePacketData(LedCommand.BRIGHTNESS, [brightness]))
-            self._brightness = brightness
+            # Home Assistant uses 0-255; Govee BLE expects 1-100.
+            ble_brightness = max(1, min(100, round(brightness * 100 / 255)))
+            commands.append(self._prepareSinglePacketData(LedCommand.BRIGHTNESS, [ble_brightness]))
 
         if ATTR_RGB_COLOR in kwargs:
             red, green, blue = kwargs.get(ATTR_RGB_COLOR)
@@ -284,37 +345,55 @@ class GoveeBluetoothLight(LightEntity):
                 lightEffectIndex = int(search.group(3))
                 specialEffectIndex = int(search.group(4))
 
-                json_data = json.loads(Path(Path(__file__).parent / "jsons" / (self._model + ".json")).read_text())
-                category = json_data['data']['categories'][categoryIndex]
-                scene = category['scenes'][sceneIndex]
-                lightEffect = scene['lightEffects'][lightEffectIndex]
-                specialEffect = lightEffect['specialEffect'][specialEffectIndex]
+                if self._model_json is None:
+                    await self.hass.async_add_executor_job(self._load_model_json)
+                if self._model_json is None:
+                    _LOGGER.warning("Skipping effect %s: no model JSON for %s", effect, self._model)
+                else:
+                    try:
+                        category = self._model_json['data']['categories'][categoryIndex]
+                        scene = category['scenes'][sceneIndex]
+                        lightEffect = scene['lightEffects'][lightEffectIndex]
+                        specialEffect = lightEffect['specialEffect'][specialEffectIndex]
+                        scene_param = base64.b64decode(specialEffect['scenceParam'])
+                    except (KeyError, IndexError, TypeError, ValueError) as err:
+                        _LOGGER.warning("Skipping unknown effect %s for %s: %s", effect, self._model, err)
+                    else:
+                        # Prepare packets to send big payload in separated chunks
+                        for command in prepareMultiplePacketsData(0xa3,
+                                                                  array.array('B', [0x02]),
+                                                                  array.array('B', scene_param)):
+                            commands.append(command)
 
-                # Prepare packets to send big payload in separated chunks
-                for command in prepareMultiplePacketsData(0xa3,
-                                                          array.array('B', [0x02]),
-                                                          array.array('B',
-                                                                      base64.b64decode(specialEffect['scenceParam'])
-                                                                      )):
-                    commands.append(command)
+        await self._async_write_commands(commands)
 
-        for command in commands:
-            client = await self._connectBluetooth()
-            await client.write_gatt_char(UUID_CONTROL_CHARACTERISTIC, command, False)
+        # Only update the cached state after every write succeeded.
+        self._state = True
+        if brightness is not None:
+            self._brightness = brightness
 
     async def async_turn_off(self, **kwargs) -> None:
-        client = await self._connectBluetooth()
-        await client.write_gatt_char(UUID_CONTROL_CHARACTERISTIC,
-                                     self._prepareSinglePacketData(LedCommand.POWER, [0x0]), False)
+        await self._async_write_commands([self._prepareSinglePacketData(LedCommand.POWER, [0x0])])
         self._state = False
 
     async def _connectBluetooth(self) -> BleakClient:
-        for i in range(3):
+        ble_device = None
+        if self.hass is not None:
+            # Refresh the BLEDevice so the connection uses the currently reachable
+            # adapter / proxy instead of a stale handle captured at startup.
+            ble_device = bluetooth.async_ble_device_from_address(self.hass, self._mac.upper(), connectable=True)
+        if ble_device is None:
+            ble_device = self._ble_device
+
+        last_err: Exception | None = None
+        for _ in range(3):
             try:
-                client = await bleak_retry_connector.establish_connection(BleakClient, self._ble_device, self.unique_id)
-                return client
-            except:
-                continue
+                return await bleak_retry_connector.establish_connection(BleakClient, ble_device, self.unique_id)
+            except Exception as err:  # noqa: BLE001
+                last_err = err
+                _LOGGER.debug("Failed to connect to Govee BLE light %s: %s", self._mac, err)
+
+        raise HomeAssistantError(f"Failed to connect to Govee BLE light {self._mac}") from last_err
 
     def _prepareSinglePacketData(self, cmd, payload):
         if not isinstance(cmd, int):
